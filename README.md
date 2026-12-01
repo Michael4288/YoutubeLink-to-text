@@ -67,6 +67,8 @@ The app checks which tracks are available before downloading captions. It does n
 
 The language argument is optional. If omitted, the app requests Spanish and English subtitles:
 
+Use `--help` or `-h` for usage and `--version` or `-V` to print the package version. Usage errors are written to stderr and exit with code 2.
+
 ```powershell
 .\target\release\texto-youtube-cli.exe "https://www.youtube.com/watch?v=VIDEO_ID" es,en
 ```

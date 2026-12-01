@@ -67,6 +67,8 @@ La aplicación consulta qué pistas existen antes de descargar subtítulos. No d
 
 El argumento de idiomas es opcional. Si lo omites, se solicitan subtítulos en español e inglés:
 
+Usa `--help` o `-h` para ver el uso, y `--version` o `-V` para mostrar la versión del paquete. Los errores de uso van a stderr y terminan con el código 2.
+
 ```powershell
 .\target\release\texto-youtube-cli.exe "https://www.youtube.com/watch?v=ID_DEL_VIDEO" es,en
 ```
