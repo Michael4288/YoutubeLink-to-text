@@ -1,9 +1,11 @@
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug)]
@@ -16,7 +18,7 @@ pub struct SubtitleTrack {
 
 const VALID_YOUTUBE_EXAMPLE: &str = "https://www.youtube.com/watch?v=VIDEO_ID";
 
-fn normalize_youtube_url(input: &str) -> Result<String, String> {
+pub(crate) fn normalize_youtube_url(input: &str) -> Result<String, String> {
     let invalid = || {
         format!(
             "El enlace no es válido. Usa una URL de un video de YouTube, por ejemplo: {VALID_YOUTUBE_EXAMPLE}"
@@ -282,6 +284,17 @@ pub fn fetch(
     yt_dlp: Option<&Path>,
     deno: Option<&Path>,
 ) -> Result<String, String> {
+    let cancellation = AtomicBool::new(false);
+    fetch_cancellable(url, languages, yt_dlp, deno, &cancellation)
+}
+
+pub fn fetch_cancellable(
+    url: &str,
+    languages: &str,
+    yt_dlp: Option<&Path>,
+    deno: Option<&Path>,
+    cancellation: &AtomicBool,
+) -> Result<String, String> {
     let normalized_url = normalize_youtube_url(url)?;
     let languages = languages.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",");
     if languages.is_empty() {
@@ -294,7 +307,8 @@ pub fn fetch(
 
     fetch_in_temp(&env::temp_dir(), |dir| {
         let template = dir.join("sub.%(ext)s");
-        let output = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("--js-runtimes")
             .arg(format!("deno:{}", deno.display()))
             .args([
@@ -303,13 +317,58 @@ pub fn fetch(
                 "--sub-format", "vtt", "--output",
             ])
             .arg(&template)
-            .arg(&normalized_url)
-            .output()?;
+            .arg(&normalized_url);
+        let output = run_cancellable_command(&mut command, cancellation)?;
         Ok(FetchOutput {
             success: output.status.success(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     })
+}
+
+fn run_cancellable_command(
+    command: &mut Command,
+    cancellation: &AtomicBool,
+) -> std::io::Result<ProcessOutput> {
+    let mut child = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut stderr = child.stderr.take().expect("stderr was piped");
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    loop {
+        if cancellation.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "la solicitud se canceló",
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let status = child.wait()?;
+                let stderr = reader
+                    .join()
+                    .map_err(|_| std::io::Error::other("falló la lectura de stderr"))??;
+                return Ok(ProcessOutput { status, stderr });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(error);
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+struct ProcessOutput {
+    status: ExitStatus,
+    stderr: Vec<u8>,
 }
 
 static TEMP_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
