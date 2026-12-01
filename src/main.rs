@@ -2,10 +2,13 @@
 
 mod transcript;
 mod preferences;
+mod export;
 
 use std::{
-    ffi::c_void,
+    ffi::{c_void, OsString},
     mem,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr,
     thread,
 };
@@ -55,6 +58,11 @@ const IDC_VIDEO_LABEL: i32 = 111;
 const IDC_TRACKS_LABEL: i32 = 112;
 const IDC_TRACKS_HELP: i32 = 113;
 const IDC_RESULT_LABEL: i32 = 114;
+const IDC_SAVE: i32 = 115;
+const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
+const OFN_NOCHANGEDIR: u32 = 0x00000008;
+const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+const OFN_EXPLORER: u32 = 0x00080000;
 const LBS_NOTIFY: u32 = 0x0001;
 const LBS_EXTENDEDSEL: u32 = 0x0800;
 const LB_ADDSTRING: u32 = 0x0180;
@@ -101,6 +109,33 @@ struct WndClassW {
     class_name: *const u16,
 }
 
+#[repr(C)]
+struct OpenFileNameW {
+    size: u32,
+    owner: Hwnd,
+    instance: Hinstance,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    default_extension: *const u16,
+    custom_data: isize,
+    hook: *mut c_void,
+    template_name: *const u16,
+    reserved: *mut c_void,
+    reserved_size: u32,
+    flags_ex: u32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassW(class: *const WndClassW) -> u16;
@@ -132,6 +167,12 @@ unsafe extern "system" {
     fn GetSysColorBrush(index: i32) -> Hwnd;
 }
 
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetSaveFileNameW(file_name: *mut OpenFileNameW) -> i32;
+    fn CommDlgExtendedError() -> u32;
+}
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32,
@@ -154,6 +195,46 @@ fn wide(value: &str) -> Vec<u16> {
 fn set_text(hwnd: Hwnd, value: &str) {
     let text = wide(value);
     unsafe { SetWindowTextW(hwnd, text.as_ptr()); }
+}
+
+fn save_dialog(owner: Hwnd, suggested_name: &str) -> Result<Option<PathBuf>, String> {
+    let filter = wide("Texto sin formato (*.txt)\0*.txt\0\0");
+    let title = wide("Guardar transcripción");
+    let extension = wide("txt");
+    let mut file = vec![0u16; 32_768];
+    let suggested = suggested_name.encode_utf16().take(file.len() - 1).collect::<Vec<_>>();
+    file[..suggested.len()].copy_from_slice(&suggested);
+    let mut dialog = OpenFileNameW {
+        size: mem::size_of::<OpenFileNameW>() as u32,
+        owner,
+        instance: ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: ptr::null_mut(),
+        max_custom_filter: 0,
+        filter_index: 1,
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: ptr::null(),
+        title: title.as_ptr(),
+        flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        file_offset: 0,
+        file_extension: 0,
+        default_extension: extension.as_ptr(),
+        custom_data: 0,
+        hook: ptr::null_mut(),
+        template_name: ptr::null(),
+        reserved: ptr::null_mut(),
+        reserved_size: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        return if error == 0 { Ok(None) } else { Err(format!("No se pudo abrir el diálogo para guardar (código 0x{error:X}).")) };
+    }
+    let length = file.iter().position(|unit| *unit == 0).unwrap_or(file.len());
+    Ok(Some(PathBuf::from(OsString::from_wide(&file[..length]))))
 }
 
 fn create_control(parent: Hwnd, class: &str, label: &str, id: i32, style: u32,
@@ -183,12 +264,13 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             create_control(hwnd, "EDIT", "", IDC_TEXT, WS_BORDER | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                 34, 526, 816, 220);
             create_control(hwnd, "BUTTON", "Copiar texto", IDC_COPY, BS_PUSHBUTTON, 700, 488, 150, 34);
+            create_control(hwnd, "BUTTON", "Guardar texto", IDC_SAVE, BS_PUSHBUTTON, 550, 488, 140, 34);
             create_control(hwnd, "STATIC", "Pega un enlace para comenzar.", IDC_STATUS, 0, 34, 772, 760, 28);
             let regular_name = wide("Segoe UI");
             let regular = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let title = CreateFontW(-28, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let section = CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
-            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY] {
+            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY, IDC_SAVE] {
                 SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, regular as usize, 1);
             }
             SendMessageW(GetDlgItem(hwnd, IDC_TITLE), WM_SETFONT, title as usize, 1);
@@ -197,6 +279,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             }
             EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
             EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
+            EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
             0
         }
         WM_SIZE => {
@@ -212,7 +295,8 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             MoveWindow(GetDlgItem(hwnd, IDC_DISCOVER), width - 184, 176, 150, 36, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_TRACKS), 34, 290, content_width, 126, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_FETCH), width - 184, 430, 150, 38, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_RESULT_LABEL), 34, 492, content_width - 170, 26, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_RESULT_LABEL), 34, 492, content_width - 320, 26, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_SAVE), width - 334, 488, 140, 34, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_COPY), width - 184, 488, 150, 34, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_TEXT), 34, 526, content_width, output_height, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_STATUS), 34, height - 48, content_width, 28, 1);
@@ -253,6 +337,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "");
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "El enlace cambió. Busca de nuevo los idiomas.");
             } else if id == IDC_DISCOVER {
                 let input = GetDlgItem(hwnd, IDC_URL);
@@ -268,6 +353,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "Consultando las pistas de subtítulos…");
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "Buscando idiomas…");
                 let window = hwnd as isize;
@@ -312,6 +398,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "Obteniendo las pistas seleccionadas…");
@@ -330,6 +417,32 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     let payload = Box::into_raw(Box::new(result));
                     unsafe { PostMessageW(window as Hwnd, WM_APP_RESULT, 0, payload as Lparam); }
                 });
+            } else if id == IDC_SAVE {
+                let edit = GetDlgItem(hwnd, IDC_TEXT);
+                let length = GetWindowTextLengthW(edit).max(0) as usize;
+                let mut text_buffer = vec![0u16; length + 1];
+                GetWindowTextW(edit, text_buffer.as_mut_ptr(), text_buffer.len() as i32);
+                let text = String::from_utf16_lossy(&text_buffer[..length]);
+                if text.trim().is_empty() {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "No hay texto para guardar.");
+                    return 0;
+                }
+                let input = GetDlgItem(hwnd, IDC_URL);
+                let url_length = GetWindowTextLengthW(input).max(0) as usize;
+                let mut url_buffer = vec![0u16; url_length + 1];
+                GetWindowTextW(input, url_buffer.as_mut_ptr(), url_buffer.len() as i32);
+                let url = String::from_utf16_lossy(&url_buffer[..url_length]);
+                let suggested = transcript::video_id_from_url(&url)
+                    .map(|id| format!("transcript-{id}.txt"))
+                    .unwrap_or_else(|| "transcript.txt".into());
+                match save_dialog(hwnd, &suggested) {
+                    Ok(None) => {}
+                    Err(error) => set_text(GetDlgItem(hwnd, IDC_STATUS), &format!("! {error}")),
+                    Ok(Some(path)) => match export::write_transcript(&path, &text) {
+                        Ok(()) => set_text(GetDlgItem(hwnd, IDC_STATUS), &format!("✓ Guardado en {}", path.display())),
+                        Err(error) => set_text(GetDlgItem(hwnd, IDC_STATUS), &format!("! No pude guardar en {}: {error}", path.display())),
+                    },
+                }
             } else if id == IDC_COPY {
                 let edit = GetDlgItem(hwnd, IDC_TEXT);
                 let length = GetWindowTextLengthW(edit).max(0) as usize;
@@ -364,14 +477,17 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             let result = Box::from_raw(lparam as *mut Result<String, String>);
             match *result {
                 Ok(text) => {
+                    let has_text = !text.trim().is_empty();
                     SendMessageW(GetDlgItem(hwnd, IDC_TEXT), EM_SETSEL, 0, -1);
-                    let text = wide(&text);
-                    SendMessageW(GetDlgItem(hwnd, IDC_TEXT), EM_REPLACESEL, 1, text.as_ptr() as Lparam);
+                    let wide_text = wide(&text);
+                    SendMessageW(GetDlgItem(hwnd, IDC_TEXT), EM_REPLACESEL, 1, wide_text.as_ptr() as Lparam);
                     EnableWindow(GetDlgItem(hwnd, IDC_COPY), 1);
+                    EnableWindow(GetDlgItem(hwnd, IDC_SAVE), if has_text { 1 } else { 0 });
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "✓ Subtítulos listos. Ya puedes copiarlos.");
                 }
                 Err(error) => {
                     EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
+                    EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "! No se pudo obtener el texto. Detalle en el resultado.");
                     SendMessageW(GetDlgItem(hwnd, IDC_TEXT), EM_SETSEL, 0, -1);
                     set_text(GetDlgItem(hwnd, IDC_TEXT), &error);
