@@ -126,6 +126,13 @@ fn normalize_youtube_url(input: &str) -> Result<String, String> {
     Ok(format!("https://www.youtube.com/watch?v={video_id}"))
 }
 
+pub fn video_id_from_url(input: &str) -> Option<String> {
+    normalize_youtube_url(input)
+        .ok()?
+        .split_once("v=")
+        .map(|(_, id)| id.to_owned())
+}
+
 impl SubtitleTrack {
     pub fn display_name(&self) -> String {
         format!("{} — {} ({})", self.code, self.name, self.source)
