@@ -61,6 +61,8 @@ Al compartir la aplicación, mantén juntos estos cuatro archivos: `texto-youtub
 
 Usa el filtro local sobre la lista para buscar por código de idioma, nombre visible o fuente manual/automática. Filtrar no cambia las selecciones: las pistas seleccionadas siguen seleccionadas aunque queden ocultas y se incluyen al obtener la transcripción.
 
+Para procesar varios videos, pega una URL por línea. Busca los idiomas para cargar las pistas del primer enlace válido, selecciona los idiomas que se aplicarán a la cola y pulsa **Preparar cola**. Revisa las líneas inválidas en el resultado y pulsa **Iniciar cola** para procesar los enlaces válidos en orden. La app continúa si falla un video. **Cancelar cola** detiene el proceso `yt-dlp`, limpia sus archivos temporales y marca los videos pendientes como cancelados. Puedes copiar el resultado combinado con **Copiar texto**.
+
 Pulsa **Guardar texto**, junto a **Copiar texto**, para guardar exactamente el contenido visible como texto UTF-8. El diálogo sugiere `transcript-<id-del-video>.txt`; cancelar no cambia el resultado.
 
 Al iniciar la descarga, la aplicación recuerda los códigos elegidos en `%APPDATA%\TextoYoutube\preferences.json`. En la siguiente búsqueda selecciona todos los idiomas guardados que ofrezca el video. Si ninguno está disponible, usa español, luego inglés y finalmente la primera pista. Borra `preferences.json` para restablecer esta preferencia; el archivo solo guarda códigos de idioma.

@@ -61,6 +61,8 @@ Keep these four files together when sharing the app: `texto-youtube.exe`, `texto
 
 Use the local filter above the track list to search by language code, display name, or manual/automatic source. Filtering does not change your selections; selected tracks remain selected while hidden and are included when you retrieve the transcript.
 
+To process several videos, paste one URL per line. Search languages to load tracks from the first valid URL, select the languages for the queue, then select **Prepare queue**. Review invalid lines in the result and select **Start queue** to process the valid links in order. The app continues after a video fails. **Cancel queue** stops the active `yt-dlp` process, cleans up its temporary files, and marks remaining videos as canceled. The combined result can be copied with **Copy text**.
+
 Select **Save text** beside **Copy text** to save exactly what is shown in the result as UTF-8 plain text. The Save As dialog suggests `transcript-<video-id>.txt`; canceling leaves the result unchanged.
 
 When retrieval starts, the app remembers the selected language codes in `%APPDATA%\TextoYoutube\preferences.json`. On the next search it preselects all remembered languages available for that video. If none are available, it falls back to Spanish, then English, then the first track. Delete `preferences.json` to reset this preference; it stores language codes only.
