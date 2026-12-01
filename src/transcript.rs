@@ -2,6 +2,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -282,82 +283,92 @@ pub fn fetch(
     deno: Option<&Path>,
 ) -> Result<String, String> {
     let normalized_url = normalize_youtube_url(url)?;
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let dir = env::temp_dir().join(format!("texto-youtube-{stamp}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("No pude crear carpeta temporal: {e}"))?;
-    let template = dir.join("sub.%(ext)s");
-    let executable = yt_dlp
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("yt-dlp"));
-    let languages = languages
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(",");
+    let languages = languages.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",");
     if languages.is_empty() {
-        let _ = fs::remove_dir_all(&dir);
         return Err("Escribe al menos un idioma, por ejemplo: es,en".into());
     }
     let Some(deno) = deno else {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(
-            "No encuentro Deno junto a la aplicación. Vuelve a ejecutar setup.ps1 y build.ps1."
-                .into(),
-        );
+        return Err("No encuentro Deno junto a la aplicación. Vuelve a ejecutar setup.ps1 y build.ps1.".into());
     };
+    let executable = yt_dlp.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("yt-dlp"));
 
-    let result = Command::new(executable)
-        .arg("--js-runtimes")
-        .arg(format!("deno:{}", deno.display()))
-        .args([
-            "--sleep-requests",
-            "1",
-            "--sleep-subtitles",
-            "2",
-            "--retry-sleep",
-            "http:exp=2:30",
-            "--skip-download",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-langs",
-            &languages,
-            "--sub-format",
-            "vtt",
-            "--output",
-        ])
-        .arg(&template)
-        .arg(&normalized_url)
-        .output();
+    fetch_in_temp(&env::temp_dir(), |dir| {
+        let template = dir.join("sub.%(ext)s");
+        let output = Command::new(executable)
+            .arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()))
+            .args([
+                "--sleep-requests", "1", "--sleep-subtitles", "2", "--retry-sleep", "http:exp=2:30",
+                "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", &languages,
+                "--sub-format", "vtt", "--output",
+            ])
+            .arg(&template)
+            .arg(&normalized_url)
+            .output()?;
+        Ok(FetchOutput {
+            success: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    })
+}
 
-    let output = match result {
-        Ok(output) => output,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(format!("No pude iniciar yt-dlp: {e}"));
+static TEMP_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirectory {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+impl TempDirectory {
+    fn create(root: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        for _ in 0..100 {
+            let path = root.join(format!("texto-youtube-{}-{stamp}-{}", std::process::id(), TEMP_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed)));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, cleaned: false }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
         }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = fs::remove_dir_all(&dir);
-        if stderr.contains("429") || stderr.contains("Too Many Requests") {
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no se pudo crear un nombre único para la carpeta temporal"))
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        if self.cleaned { return Ok(()); }
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => { self.cleaned = true; Ok(()) }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => { self.cleaned = true; Ok(()) }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) { let _ = self.cleanup(); }
+}
+
+struct FetchOutput {
+    success: bool,
+    stderr: String,
+}
+
+fn fetch_in_temp(
+    temporary_root: &Path,
+    runner: impl FnOnce(&Path) -> std::io::Result<FetchOutput>,
+) -> Result<String, String> {
+    let mut temporary = TempDirectory::create(temporary_root)
+        .map_err(|error| format!("No pude crear carpeta temporal: {error}"))?;
+    let output = runner(&temporary.path).map_err(|error| format!("No pude iniciar yt-dlp: {error}"))?;
+    if !output.success {
+        if output.stderr.contains("429") || output.stderr.contains("Too Many Requests") {
             return Err("YouTube limitó temporalmente las solicitudes (HTTP 429). Espera unos minutos y vuelve a intentar.".into());
         }
-        let message = stderr
-            .lines()
-            .filter(|line| !line.contains("WARNING: ffmpeg not found"))
-            .collect::<Vec<_>>()
-            .join("\r\n")
-            .trim()
-            .to_owned();
+        let message = output.stderr.lines().filter(|line| !line.contains("WARNING: ffmpeg not found")).collect::<Vec<_>>().join("\r\n").trim().to_owned();
         return Err(format!("yt-dlp no pudo obtener los subtítulos. {message}"));
     }
 
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+    let mut files: Vec<PathBuf> = fs::read_dir(&temporary.path)
         .map_err(|e| format!("No pude leer los subtítulos: {e}"))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -369,10 +380,7 @@ pub fn fetch(
     for file in &files {
         let vtt = match fs::read_to_string(file) {
             Ok(vtt) => vtt,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(format!("No pude leer la transcripción: {e}"));
-            }
+            Err(e) => return Err(format!("No pude leer la transcripción: {e}")),
         };
         let text = clean_vtt(&vtt);
         if !text.is_empty() {
@@ -385,9 +393,7 @@ pub fn fetch(
         }
     }
     let transcript = transcripts.join("\r\n\r\n");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let had_rate_limit = stderr.contains("429") || stderr.contains("Too Many Requests");
-    let _ = fs::remove_dir_all(&dir);
+    let had_rate_limit = output.stderr.contains("429") || output.stderr.contains("Too Many Requests");
 
     if transcript.is_empty() {
         if had_rate_limit {
@@ -396,10 +402,14 @@ pub fn fetch(
             Err("Este video no tiene subtítulos disponibles.".into())
         }
     } else {
-        if had_rate_limit {
-            Ok(format!("Algunas pistas no se pudieron obtener porque YouTube respondió HTTP 429. Espera unos minutos para volver a intentarlo.\r\n\r\n{transcript}"))
+        let transcript = if had_rate_limit {
+            format!("Algunas pistas no se pudieron obtener porque YouTube respondió HTTP 429. Espera unos minutos para volver a intentarlo.\r\n\r\n{transcript}")
         } else {
-            Ok(transcript)
+            transcript
+        };
+        match temporary.cleanup() {
+            Ok(()) => Ok(transcript),
+            Err(error) => Ok(format!("Aviso: no pude limpiar los archivos temporales: {error}\r\n\r\n{transcript}")),
         }
     }
 }
@@ -631,5 +641,81 @@ mod parsing_tests {
     fn records_existing_behavior_for_bom_and_malformed_timestamps() {
         let vtt = "\u{feff}WEBVTT\n\nnot-a-time --> still-skipped\ntexto\n";
         assert_eq!(clean_vtt(vtt), "\u{feff}WEBVTT\r\ntexto");
+    }
+}
+
+
+#[cfg(test)]
+mod temp_cleanup_tests {
+    use super::{fetch_in_temp, FetchOutput};
+    use std::{fs, io, path::Path, time::{SystemTime, UNIX_EPOCH}};
+
+    fn root() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("texto-youtube-cleanup-test-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()))
+    }
+
+    fn successful_output() -> FetchOutput { FetchOutput { success: true, stderr: String::new() } }
+
+    fn assert_clean(root: &Path) {
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        let _ = fs::remove_dir(root);
+    }
+
+    #[test]
+    fn removes_temporary_directory_after_process_launch_failure() {
+        let root = root();
+        fs::create_dir_all(&root).unwrap();
+        let error = fetch_in_temp(&root, |_| Err(io::Error::other("mock launch failure"))).unwrap_err();
+        assert!(error.contains("mock launch failure"));
+        assert_clean(&root);
+    }
+
+    #[test]
+    fn removes_temporary_directory_after_nonzero_process_exit() {
+        let root = root();
+        let error = fetch_in_temp(&root, |_| Ok(FetchOutput { success: false, stderr: "mock failure".into() })).unwrap_err();
+        assert!(error.contains("mock failure"));
+        assert_clean(&root);
+    }
+
+    #[test]
+    fn removes_temporary_directory_when_no_subtitles_are_returned() {
+        let root = root();
+        let error = fetch_in_temp(&root, |_| Ok(successful_output())).unwrap_err();
+        assert!(error.contains("no tiene subtítulos"));
+        assert_clean(&root);
+    }
+
+    #[test]
+    fn removes_temporary_directory_when_enumeration_fails() {
+        let root = root();
+        let error = fetch_in_temp(&root, |directory| {
+            fs::remove_dir(directory)?;
+            Ok(successful_output())
+        }).unwrap_err();
+        assert!(error.contains("No pude leer los subtítulos"));
+        assert_clean(&root);
+    }
+
+    #[test]
+    fn removes_temporary_directory_when_a_subtitle_cannot_be_read() {
+        let root = root();
+        let error = fetch_in_temp(&root, |directory| {
+            fs::create_dir(directory.join("sub.es.vtt"))?;
+            Ok(successful_output())
+        }).unwrap_err();
+        assert!(error.contains("No pude leer la transcripción"));
+        assert_clean(&root);
+    }
+
+    #[test]
+    fn keeps_successful_text_and_removes_the_temporary_directory() {
+        let root = root();
+        let transcript = fetch_in_temp(&root, |directory| {
+            fs::write(directory.join("sub.es.vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHola\n")?;
+            Ok(successful_output())
+        }).unwrap();
+        assert_eq!(transcript, "===== es =====\r\nHola");
+        assert_clean(&root);
     }
 }
