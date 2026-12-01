@@ -70,6 +70,7 @@ WebVTT cue tags are removed and common text entities are decoded, including quot
 The language argument is optional. If omitted, the app requests Spanish and English subtitles:
 
 Use `--help` or `-h` for usage and `--version` or `-V` to print the package version. Usage errors are written to stderr and exit with code 2.
+Run the offline Rust regression suite from the project folder with `cargo test --locked`.
 
 ```powershell
 .\target\release\texto-youtube-cli.exe "https://www.youtube.com/watch?v=VIDEO_ID" es,en
