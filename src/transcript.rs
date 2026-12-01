@@ -570,3 +570,59 @@ mod url_validation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parsing_tests {
+    use super::{clean_vtt, parse_tracks, valid_language_code};
+
+    #[test]
+    fn parses_manual_tracks_and_preserves_source() {
+        let tracks = parse_tracks("Available subtitles for video:\nLanguage Name Formats\nes Spanish vtt\nfr French vtt\n");
+        assert_eq!(tracks.iter().map(|track| track.code.as_str()).collect::<Vec<_>>(), ["es", "fr"]);
+        assert!(tracks.iter().all(|track| track.source == "manual"));
+    }
+
+    #[test]
+    fn parses_automatic_tracks_and_malformed_output_as_empty() {
+        let tracks = parse_tracks("Available automatic captions for video:\nLanguage Name Formats\nfr French, vtt, srv1\n");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source, "automático");
+        assert_eq!(tracks[0].name, "French");
+        assert!(parse_tracks("{malformed json").is_empty());
+        assert!(parse_tracks("{\"subtitles\":[]}").is_empty());
+    }
+
+    #[test]
+    fn merges_duplicate_sources_and_sorts_ties_by_name() {
+        let tracks = parse_tracks(concat!(
+            "Available automatic captions for video:\nLanguage Name Formats\n",
+            "zz Zulu, vtt\naa Alpha, vtt\nes Español automático, vtt\n",
+            "Available subtitles for video:\nLanguage Name Formats\n",
+            "es Español manual vtt\n"
+        ));
+        assert_eq!(tracks.iter().map(|track| track.code.as_str()).collect::<Vec<_>>(), ["es", "aa", "zz"]);
+        assert_eq!(tracks[0].source, "manual + automático");
+        assert_eq!(tracks[1].name, "Alpha");
+    }
+
+    #[test]
+    fn rejects_invalid_language_codes_and_empty_sections() {
+        for code in ["", "@@", "en!", "漢字"] { assert!(!valid_language_code(code)); }
+        for code in ["es", "pt-BR", "zh_Hans"] { assert!(valid_language_code(code)); }
+        assert!(parse_tracks("Available subtitles for video:\nLanguage Name Formats\n").is_empty());
+    }
+
+    #[test]
+    fn cleans_lf_crlf_cue_headers_tags_whitespace_duplicates_and_unicode() {
+        let lf = "WEBVTT\n\ncue-1\n00:00:00.000 --> 00:00:01.000\n<b>Olá</b> <00:00:00.500>mundo 😀\n\n00:00:01.000 --> 00:00:02.000\nOlá mundo 😀\n";
+        assert_eq!(clean_vtt(lf), "cue-1\r\nOlá mundo 😀");
+        let crlf = "WEBVTT\r\n\r\n00:00:00.000 --> 00:00:01.000\r\n   \r\n00:00:01.000 --> 00:00:02.000\r\nAdiós, café\r\n";
+        assert_eq!(clean_vtt(crlf), "Adiós, café");
+    }
+
+    #[test]
+    fn records_existing_behavior_for_bom_and_malformed_timestamps() {
+        let vtt = "\u{feff}WEBVTT\n\nnot-a-time --> still-skipped\ntexto\n";
+        assert_eq!(clean_vtt(vtt), "\u{feff}WEBVTT\r\ntexto");
+    }
+}
