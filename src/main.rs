@@ -4,6 +4,7 @@ mod transcript;
 mod preferences;
 mod export;
 mod track_filter;
+mod queue;
 
 use std::{
     collections::HashSet,
@@ -12,6 +13,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
     thread,
 };
 
@@ -41,6 +43,8 @@ const EN_CHANGE: usize = 0x0300;
 const WM_DESTROY: u32 = 0x0002;
 const WM_APP_RESULT: u32 = 0x8001;
 const WM_APP_TRACKS: u32 = 0x8002;
+const WM_APP_QUEUE_UPDATE: u32 = 0x8003;
+const WM_APP_QUEUE_DONE: u32 = 0x8004;
 const SW_SHOW: i32 = 5;
 const WM_SETFONT: u32 = 0x0030;
 const EM_SETSEL: u32 = 0x00B1;
@@ -63,6 +67,8 @@ const IDC_RESULT_LABEL: i32 = 114;
 const IDC_SAVE: i32 = 115;
 const IDC_FILTER: i32 = 116;
 const IDC_FILTER_LABEL: i32 = 117;
+const IDC_QUEUE: i32 = 118;
+const IDC_CANCEL_QUEUE: i32 = 119;
 const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
 const OFN_NOCHANGEDIR: u32 = 0x00000008;
 const OFN_PATHMUSTEXIST: u32 = 0x00000800;
@@ -80,6 +86,10 @@ struct AppState {
     tracks: Vec<transcript::SubtitleTrack>,
     selected_tracks: HashSet<track_filter::TrackIdentity>,
     filter: String,
+    multi_input: bool,
+    queue_items: Vec<queue::QueueItem>,
+    queue_ready: bool,
+    queue_cancel: Option<Arc<AtomicBool>>,
 }
 
 #[repr(C)]
@@ -254,6 +264,18 @@ unsafe fn render_tracks(hwnd: Hwnd, state: &AppState) -> usize {
     visible.len()
 }
 
+fn selected_language_codes(state: &AppState) -> Vec<String> {
+    let mut codes = Vec::new();
+    for track in &state.tracks {
+        if state.selected_tracks.contains(&track_filter::identity(track))
+            && !codes.contains(&track.code)
+        {
+            codes.push(track.code.clone());
+        }
+    }
+    codes
+}
+
 fn save_dialog(owner: Hwnd, suggested_name: &str) -> Result<Option<PathBuf>, String> {
     let filter = wide("Texto sin formato (*.txt)\0*.txt\0\0");
     let title = wide("Guardar transcripción");
@@ -311,15 +333,17 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             create_control(hwnd, "STATIC", "Texto de YouTube", IDC_TITLE, 0, 32, 24, 720, 38);
             create_control(hwnd, "STATIC", "Obtén, revisa y copia subtítulos en unos pasos.", IDC_INTRO, 0, 34, 66, 720, 26);
             create_control(hwnd, "STATIC", "1   VIDEO", IDC_VIDEO_LABEL, 0, 34, 118, 400, 24);
-            create_control(hwnd, "STATIC", "Pega el enlace del video", 0, 0, 34, 148, 400, 22);
-            create_control(hwnd, "EDIT", "", IDC_URL, WS_BORDER | ES_LEFT, 34, 176, 650, 36);
-            create_control(hwnd, "BUTTON", "Buscar idiomas", IDC_DISCOVER, BS_PUSHBUTTON, 700, 176, 150, 36);
-            create_control(hwnd, "STATIC", "2   IDIOMA", IDC_TRACKS_LABEL, 0, 34, 232, 400, 24);
-            create_control(hwnd, "STATIC", "Elige una o más pistas. Se selecciona una por defecto.", IDC_TRACKS_HELP, 0, 34, 260, 700, 22);
-            create_control(hwnd, "STATIC", "Filtrar por idioma, nombre o fuente", IDC_FILTER_LABEL, 0, 34, 288, 330, 22);
-            create_control(hwnd, "EDIT", "", IDC_FILTER, WS_BORDER | ES_LEFT, 34, 310, 816, 30);
-            create_control(hwnd, "LISTBOX", "", IDC_TRACKS, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_EXTENDEDSEL, 34, 348, 816, 68);
-            create_control(hwnd, "BUTTON", "Obtener texto", IDC_FETCH, BS_PUSHBUTTON, 700, 430, 150, 38);
+            create_control(hwnd, "STATIC", "Pega uno o varios enlaces, uno por línea", 0, 0, 34, 148, 480, 22);
+            create_control(hwnd, "EDIT", "", IDC_URL, WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, 34, 176, 650, 60);
+            create_control(hwnd, "BUTTON", "Buscar idiomas", IDC_DISCOVER, BS_PUSHBUTTON, 700, 176, 150, 34);
+            create_control(hwnd, "STATIC", "2   IDIOMA", IDC_TRACKS_LABEL, 0, 34, 244, 400, 24);
+            create_control(hwnd, "STATIC", "Elige una o más pistas. Se selecciona una por defecto.", IDC_TRACKS_HELP, 0, 34, 272, 700, 22);
+            create_control(hwnd, "STATIC", "Filtrar por idioma, nombre o fuente", IDC_FILTER_LABEL, 0, 34, 298, 330, 22);
+            create_control(hwnd, "EDIT", "", IDC_FILTER, WS_BORDER | ES_LEFT, 34, 322, 816, 30);
+            create_control(hwnd, "LISTBOX", "", IDC_TRACKS, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_EXTENDEDSEL, 34, 360, 816, 56);
+            create_control(hwnd, "BUTTON", "Cancelar cola", IDC_CANCEL_QUEUE, BS_PUSHBUTTON, 376, 430, 150, 38);
+            create_control(hwnd, "BUTTON", "Preparar cola", IDC_QUEUE, BS_PUSHBUTTON, 536, 430, 150, 38);
+            create_control(hwnd, "BUTTON", "Obtener texto", IDC_FETCH, BS_PUSHBUTTON, 696, 430, 150, 38);
             create_control(hwnd, "STATIC", "3   RESULTADO", IDC_RESULT_LABEL, 0, 34, 492, 500, 26);
             create_control(hwnd, "EDIT", "", IDC_TEXT, WS_BORDER | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                 34, 526, 816, 220);
@@ -330,7 +354,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             let regular = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let title = CreateFontW(-28, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let section = CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
-            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_FILTER_LABEL, IDC_FILTER, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY, IDC_SAVE] {
+            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_FILTER_LABEL, IDC_FILTER, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY, IDC_SAVE, IDC_QUEUE, IDC_CANCEL_QUEUE] {
                 SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, regular as usize, 1);
             }
             SendMessageW(GetDlgItem(hwnd, IDC_TITLE), WM_SETFONT, title as usize, 1);
@@ -341,6 +365,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
             EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
             EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
+            EnableWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), 0);
             0
         }
         WM_SIZE => {
@@ -350,13 +375,15 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             let output_height = (height - 584).max(170);
             for id in [IDC_TITLE, IDC_INTRO] { MoveWindow(GetDlgItem(hwnd, id), 34, if id == IDC_TITLE { 24 } else { 66 }, content_width, if id == IDC_TITLE { 38 } else { 26 }, 1); }
             MoveWindow(GetDlgItem(hwnd, IDC_VIDEO_LABEL), 34, 118, content_width, 24, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_LABEL), 34, 232, content_width, 24, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_HELP), 34, 260, content_width, 22, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_FILTER_LABEL), 34, 286, 120, 22, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_FILTER), 160, 282, (content_width - 126).max(250), 30, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_URL), 34, 176, (content_width - 166).max(220), 36, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_DISCOVER), width - 184, 176, 150, 36, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS), 34, 320, content_width, 96, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_LABEL), 34, 244, content_width, 24, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_HELP), 34, 272, content_width, 22, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_FILTER_LABEL), 34, 298, 120, 22, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_FILTER), 160, 294, (content_width - 126).max(250), 30, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_URL), 34, 176, (content_width - 166).max(220), 60, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_DISCOVER), width - 184, 176, 150, 34, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS), 34, 332, content_width, 84, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), width - 504, 430, 150, 38, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_QUEUE), width - 344, 430, 150, 38, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_FETCH), width - 184, 430, 150, 38, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_RESULT_LABEL), 34, 492, content_width - 320, 26, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_SAVE), width - 334, 488, 140, 34, 1);
@@ -400,11 +427,18 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 state.tracks.clear();
                 state.selected_tracks.clear();
                 state.filter.clear();
+                state.multi_input = false;
+                state.queue_items.clear();
+                state.queue_ready = false;
                 set_text(GetDlgItem(hwnd, IDC_FILTER), "");
+                set_text(GetDlgItem(hwnd, IDC_QUEUE), "Preparar cola");
                 SendMessageW(GetDlgItem(hwnd, IDC_TRACKS), LB_RESETCONTENT, 0, 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
-                set_text(GetDlgItem(hwnd, IDC_TEXT), "");
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 1);
+                EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 1);
+                EnableWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), 0);
+                set_text(GetDlgItem(hwnd, IDC_TEXT), "");
                 EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "El enlace cambió. Busca de nuevo los idiomas.");
@@ -420,16 +454,17 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Filtro local aplicado; las selecciones ocultas se conservan.");
                 }
             } else if id == IDC_DISCOVER {
-                let input = GetDlgItem(hwnd, IDC_URL);
-                let length = GetWindowTextLengthW(input).max(0) as usize;
-                let mut buffer = vec![0u16; length + 1];
-                GetWindowTextW(input, buffer.as_mut_ptr(), buffer.len() as i32);
-                let url = String::from_utf16_lossy(&buffer[..length]).trim().to_owned();
-                if url.is_empty() {
+                let input = control_text(hwnd, IDC_URL);
+                let plan = queue::prepare(&input);
+                let Some(url) = plan.iter().find_map(|item| item.url.clone()) else {
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Pega primero un enlace de YouTube.");
+                    set_text(GetDlgItem(hwnd, IDC_TEXT), &queue::render(&plan));
                     return 0;
-                }
+                };
+                let state = app_state(hwnd);
+                state.multi_input = plan.len() > 1;
                 EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
@@ -445,36 +480,35 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     unsafe { PostMessageW(window as Hwnd, WM_APP_TRACKS, 0, payload as Lparam); }
                 });
             } else if id == IDC_FETCH {
-                let input = GetDlgItem(hwnd, IDC_URL);
-                let length = GetWindowTextLengthW(input).max(0) as usize;
-                let mut buffer = vec![0u16; length + 1];
-                GetWindowTextW(input, buffer.as_mut_ptr(), buffer.len() as i32);
-                let url = String::from_utf16_lossy(&buffer[..length]).trim().to_owned();
-                if url.is_empty() {
-                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Pega primero un enlace de YouTube.");
+                let input = control_text(hwnd, IDC_URL);
+                let urls = input.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>();
+                if urls.len() > 1 {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Prepara la cola para procesar varios videos.");
                     return 0;
                 }
+                let Some(url) = urls.first().map(|url| (*url).to_owned()) else {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Pega primero un enlace de YouTube.");
+                    return 0;
+                };
                 let state = app_state(hwnd);
+                if state.queue_ready {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Revisa la cola y pulsa «Iniciar cola».");
+                    return 0;
+                }
                 sync_visible_selection(hwnd, state);
-                if state.selected_tracks.is_empty() {
+                let codes = selected_language_codes(state);
+                if codes.is_empty() {
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Primero busca los idiomas y selecciona una o más pistas.");
                     return 0;
                 }
-                let mut languages = Vec::new();
-                for track in &state.tracks {
-                    if state.selected_tracks.contains(&track_filter::identity(track))
-                        && !languages.contains(&track.code)
-                    {
-                        languages.push(track.code.clone());
-                    }
-                }
-                let languages = languages.join(",");
+                let languages = codes.join(",");
                 if languages.is_empty() {
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Selecciona al menos una pista.");
                     return 0;
                 }
                 let preferences_warning = preferences::save_selected_languages(&languages).err();
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
@@ -497,6 +531,81 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     let payload = Box::into_raw(Box::new(result));
                     unsafe { PostMessageW(window as Hwnd, WM_APP_RESULT, 0, payload as Lparam); }
                 });
+            } else if id == IDC_QUEUE {
+                let state = app_state(hwnd);
+                if !state.queue_ready {
+                    let plan = queue::prepare(&control_text(hwnd, IDC_URL));
+                    if plan.is_empty() {
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "Agrega al menos un enlace, uno por línea.");
+                        return 0;
+                    }
+                    let has_valid = plan.iter().any(|item| item.status == queue::QueueStatus::Pending);
+                    state.queue_items = plan;
+                    state.queue_ready = has_valid;
+                    set_text(GetDlgItem(hwnd, IDC_TEXT), &queue::render(&state.queue_items));
+                    if has_valid {
+                        set_text(GetDlgItem(hwnd, IDC_QUEUE), "Iniciar cola");
+                        EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "Revisa las líneas inválidas y pulsa «Iniciar cola» para procesar las válidas.");
+                    } else {
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "No hay enlaces válidos para procesar.");
+                    }
+                    return 0;
+                }
+
+                sync_visible_selection(hwnd, state);
+                let languages = selected_language_codes(state).join(",");
+                if languages.is_empty() {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Busca idiomas y selecciona las pistas para la cola antes de iniciarla.");
+                    return 0;
+                }
+                let preferences_warning = preferences::save_selected_languages(&languages).err();
+                let mut items = state.queue_items.clone();
+                let cancellation = Arc::new(AtomicBool::new(false));
+                state.queue_cancel = Some(cancellation.clone());
+                state.queue_ready = false;
+                set_text(GetDlgItem(hwnd, IDC_QUEUE), "Cola en curso…");
+                EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), 1);
+                EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
+                let queue_status = preferences_warning
+                    .map(|warning| format!("Procesando la cola. Aviso: {warning}"))
+                    .unwrap_or_else(|| "Procesando un video a la vez. Puedes cancelar la cola.".into());
+                set_text(GetDlgItem(hwnd, IDC_STATUS), &queue_status);
+                let window = hwnd as isize;
+                let (yt_dlp, deno) = tool_paths();
+                thread::spawn(move || {
+                    let executable = yt_dlp.filter(|path| path.exists());
+                    let runtime = deno.filter(|path| path.exists());
+                    queue::run(
+                        &mut items,
+                        &cancellation,
+                        |url, cancel| transcript::fetch_cancellable(url, &languages, executable.as_deref(), runtime.as_deref(), cancel),
+                        |snapshot| {
+                            let payload = Box::into_raw(Box::new(snapshot.to_vec()));
+                            if unsafe { PostMessageW(window as Hwnd, WM_APP_QUEUE_UPDATE, 0, payload as Lparam) } == 0 {
+                                unsafe { drop(Box::from_raw(payload)); }
+                            }
+                        },
+                    );
+                    let payload = Box::into_raw(Box::new(items));
+                    if unsafe { PostMessageW(window as Hwnd, WM_APP_QUEUE_DONE, 0, payload as Lparam) } == 0 {
+                        unsafe { drop(Box::from_raw(payload)); }
+                    }
+                });
+            } else if id == IDC_CANCEL_QUEUE {
+                let state = app_state(hwnd);
+                if let Some(cancellation) = &state.queue_cancel {
+                    cancellation.store(true, Ordering::Release);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), 0);
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Cancelando la solicitud activa y el resto de la cola…");
+                }
             } else if id == IDC_SAVE {
                 let edit = GetDlgItem(hwnd, IDC_TEXT);
                 let length = GetWindowTextLengthW(edit).max(0) as usize;
@@ -551,6 +660,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
         }
         WM_APP_RESULT => {
             EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_URL), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 1);
@@ -576,8 +686,41 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             }
             0
         }
+        WM_APP_QUEUE_UPDATE => {
+            let snapshot = Box::from_raw(lparam as *mut Vec<queue::QueueItem>);
+            let state = app_state(hwnd);
+            state.queue_items = *snapshot;
+            set_text(GetDlgItem(hwnd, IDC_TEXT), &queue::render(&state.queue_items));
+            0
+        }
+        WM_APP_QUEUE_DONE => {
+            let items = Box::from_raw(lparam as *mut Vec<queue::QueueItem>);
+            let state = app_state(hwnd);
+            state.queue_items = *items;
+            state.queue_cancel = None;
+            set_text(GetDlgItem(hwnd, IDC_TEXT), &queue::render(&state.queue_items));
+            set_text(GetDlgItem(hwnd, IDC_QUEUE), "Preparar cola");
+            EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_CANCEL_QUEUE), 0);
+            EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_URL), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_FILTER), if state.tracks.is_empty() { 0 } else { 1 });
+            let has_result = state.queue_items.iter().any(|item| item.result.is_some());
+            EnableWindow(GetDlgItem(hwnd, IDC_COPY), if has_result { 1 } else { 0 });
+            EnableWindow(GetDlgItem(hwnd, IDC_SAVE), if has_result { 1 } else { 0 });
+            let cancelled = state.queue_items.iter().any(|item| item.status == queue::QueueStatus::Cancelled);
+            set_text(
+                GetDlgItem(hwnd, IDC_STATUS),
+                if cancelled { "Cola cancelada. Se conservaron los resultados completados." }
+                else { "Cola terminada. Revisa el estado de cada video en el resultado." },
+            );
+            0
+        }
         WM_APP_TRACKS => {
             EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_QUEUE), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_URL), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 1);
             let result = Box::from_raw(lparam as *mut Result<Vec<transcript::SubtitleTrack>, String>);
@@ -598,6 +741,8 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 1);
                     if visible_count == 0 {
                         set_text(GetDlgItem(hwnd, IDC_STATUS), "No hay pistas coincidentes. Borra el filtro para ver todas.");
+                    } else if app_state(hwnd).multi_input {
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "Selecciona idiomas para todos los videos y prepara la cola.");
                     } else {
                         set_text(GetDlgItem(hwnd, IDC_STATUS), "✓ Idiomas listos. Mantén Ctrl para elegir más de uno.");
                     }
@@ -619,7 +764,12 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
         }
         WM_DESTROY => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
-            if !state.is_null() { drop(Box::from_raw(state)); }
+            if !state.is_null() {
+                if let Some(cancellation) = &(*state).queue_cancel {
+                    cancellation.store(true, Ordering::Release);
+                }
+                drop(Box::from_raw(state));
+            }
             PostQuitMessage(0);
             0
         }
@@ -653,7 +803,7 @@ fn main() {
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW,
-            100, 100, 880, 660, ptr::null_mut(), ptr::null_mut(), instance, ptr::null_mut());
+            100, 100, 880, 900, ptr::null_mut(), ptr::null_mut(), instance, ptr::null_mut());
         if hwnd.is_null() { return; }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
