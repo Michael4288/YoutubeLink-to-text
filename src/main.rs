@@ -3,8 +3,10 @@
 mod transcript;
 mod preferences;
 mod export;
+mod track_filter;
 
 use std::{
+    collections::HashSet,
     ffi::{c_void, OsString},
     mem,
     os::windows::ffi::OsStringExt,
@@ -59,6 +61,8 @@ const IDC_TRACKS_LABEL: i32 = 112;
 const IDC_TRACKS_HELP: i32 = 113;
 const IDC_RESULT_LABEL: i32 = 114;
 const IDC_SAVE: i32 = 115;
+const IDC_FILTER: i32 = 116;
+const IDC_FILTER_LABEL: i32 = 117;
 const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
 const OFN_NOCHANGEDIR: u32 = 0x00000008;
 const OFN_PATHMUSTEXIST: u32 = 0x00000800;
@@ -68,10 +72,15 @@ const LBS_EXTENDEDSEL: u32 = 0x0800;
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETSEL: u32 = 0x0185;
-const LB_GETSELCOUNT: u32 = 0x0190;
-const LB_GETSELITEMS: u32 = 0x0191;
-const LB_GETTEXTLEN: u32 = 0x018A;
-const LB_GETTEXT: u32 = 0x0189;
+const LB_GETSEL: u32 = 0x0187;
+const GWLP_USERDATA: i32 = -21;
+
+#[derive(Default)]
+struct AppState {
+    tracks: Vec<transcript::SubtitleTrack>,
+    selected_tracks: HashSet<track_filter::TrackIdentity>,
+    filter: String,
+}
 
 #[repr(C)]
 struct Point { x: i32, y: i32 }
@@ -152,6 +161,9 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
     fn GetDlgItem(hwnd: Hwnd, id: i32) -> Hwnd;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
     fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
     fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
     fn UpdateWindow(hwnd: Hwnd) -> i32;
@@ -195,6 +207,51 @@ fn wide(value: &str) -> Vec<u16> {
 fn set_text(hwnd: Hwnd, value: &str) {
     let text = wide(value);
     unsafe { SetWindowTextW(hwnd, text.as_ptr()); }
+}
+
+unsafe fn app_state(hwnd: Hwnd) -> &'static mut AppState {
+    &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState)
+}
+
+unsafe fn control_text(hwnd: Hwnd, id: i32) -> String {
+    let control = GetDlgItem(hwnd, id);
+    let length = GetWindowTextLengthW(control).max(0) as usize;
+    let mut buffer = vec![0u16; length + 1];
+    GetWindowTextW(control, buffer.as_mut_ptr(), buffer.len() as i32);
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+unsafe fn sync_visible_selection(hwnd: Hwnd, state: &mut AppState) {
+    let visible = track_filter::visible_indices(&state.tracks, &state.filter);
+    let list = GetDlgItem(hwnd, IDC_TRACKS);
+    let selected_visible = visible
+        .iter()
+        .enumerate()
+        .filter_map(|(row, track_index)| {
+            (SendMessageW(list, LB_GETSEL, row, 0) > 0).then_some(*track_index)
+        })
+        .collect::<HashSet<_>>();
+    track_filter::update_visible_selection(
+        &mut state.selected_tracks,
+        &state.tracks,
+        &visible,
+        &selected_visible,
+    );
+}
+
+unsafe fn render_tracks(hwnd: Hwnd, state: &AppState) -> usize {
+    let list = GetDlgItem(hwnd, IDC_TRACKS);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    let visible = track_filter::visible_indices(&state.tracks, &state.filter);
+    for (row, index) in visible.iter().enumerate() {
+        let track = &state.tracks[*index];
+        let label = wide(&track.display_name());
+        SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as Lparam);
+        if state.selected_tracks.contains(&track_filter::identity(track)) {
+            SendMessageW(list, LB_SETSEL, 1, row as Lparam);
+        }
+    }
+    visible.len()
 }
 
 fn save_dialog(owner: Hwnd, suggested_name: &str) -> Result<Option<PathBuf>, String> {
@@ -250,6 +307,7 @@ fn create_control(parent: Hwnd, class: &str, label: &str, id: i32, style: u32,
 unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, lparam: Lparam) -> Lresult {
     match message {
         WM_CREATE => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::<AppState>::default()) as isize);
             create_control(hwnd, "STATIC", "Texto de YouTube", IDC_TITLE, 0, 32, 24, 720, 38);
             create_control(hwnd, "STATIC", "Obtén, revisa y copia subtítulos en unos pasos.", IDC_INTRO, 0, 34, 66, 720, 26);
             create_control(hwnd, "STATIC", "1   VIDEO", IDC_VIDEO_LABEL, 0, 34, 118, 400, 24);
@@ -258,7 +316,9 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             create_control(hwnd, "BUTTON", "Buscar idiomas", IDC_DISCOVER, BS_PUSHBUTTON, 700, 176, 150, 36);
             create_control(hwnd, "STATIC", "2   IDIOMA", IDC_TRACKS_LABEL, 0, 34, 232, 400, 24);
             create_control(hwnd, "STATIC", "Elige una o más pistas. Se selecciona una por defecto.", IDC_TRACKS_HELP, 0, 34, 260, 700, 22);
-            create_control(hwnd, "LISTBOX", "", IDC_TRACKS, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_EXTENDEDSEL, 34, 290, 816, 126);
+            create_control(hwnd, "STATIC", "Filtrar por idioma, nombre o fuente", IDC_FILTER_LABEL, 0, 34, 288, 330, 22);
+            create_control(hwnd, "EDIT", "", IDC_FILTER, WS_BORDER | ES_LEFT, 34, 310, 816, 30);
+            create_control(hwnd, "LISTBOX", "", IDC_TRACKS, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_EXTENDEDSEL, 34, 348, 816, 68);
             create_control(hwnd, "BUTTON", "Obtener texto", IDC_FETCH, BS_PUSHBUTTON, 700, 430, 150, 38);
             create_control(hwnd, "STATIC", "3   RESULTADO", IDC_RESULT_LABEL, 0, 34, 492, 500, 26);
             create_control(hwnd, "EDIT", "", IDC_TEXT, WS_BORDER | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
@@ -270,7 +330,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             let regular = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let title = CreateFontW(-28, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
             let section = CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, regular_name.as_ptr());
-            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY, IDC_SAVE] {
+            for id in [IDC_INTRO, IDC_VIDEO_LABEL, IDC_TRACKS_LABEL, IDC_TRACKS_HELP, IDC_FILTER_LABEL, IDC_FILTER, IDC_RESULT_LABEL, IDC_URL, IDC_TRACKS, IDC_TEXT, IDC_STATUS, IDC_DISCOVER, IDC_FETCH, IDC_COPY, IDC_SAVE] {
                 SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, regular as usize, 1);
             }
             SendMessageW(GetDlgItem(hwnd, IDC_TITLE), WM_SETFONT, title as usize, 1);
@@ -280,6 +340,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
             EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
             EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
+            EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
             0
         }
         WM_SIZE => {
@@ -291,9 +352,11 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             MoveWindow(GetDlgItem(hwnd, IDC_VIDEO_LABEL), 34, 118, content_width, 24, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_LABEL), 34, 232, content_width, 24, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_TRACKS_HELP), 34, 260, content_width, 22, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_FILTER_LABEL), 34, 286, 120, 22, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_FILTER), 160, 282, (content_width - 126).max(250), 30, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_URL), 34, 176, (content_width - 166).max(220), 36, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_DISCOVER), width - 184, 176, 150, 36, 1);
-            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS), 34, 290, content_width, 126, 1);
+            MoveWindow(GetDlgItem(hwnd, IDC_TRACKS), 34, 320, content_width, 96, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_FETCH), width - 184, 430, 150, 38, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_RESULT_LABEL), 34, 492, content_width - 320, 26, 1);
             MoveWindow(GetDlgItem(hwnd, IDC_SAVE), width - 334, 488, 140, 34, 1);
@@ -333,12 +396,29 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
         WM_COMMAND => {
             let id = (wparam & 0xffff) as i32;
             if id == IDC_URL && (wparam >> 16) == EN_CHANGE {
+                let state = app_state(hwnd);
+                state.tracks.clear();
+                state.selected_tracks.clear();
+                state.filter.clear();
+                set_text(GetDlgItem(hwnd, IDC_FILTER), "");
                 SendMessageW(GetDlgItem(hwnd, IDC_TRACKS), LB_RESETCONTENT, 0, 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "");
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_COPY), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "El enlace cambió. Busca de nuevo los idiomas.");
+            } else if id == IDC_FILTER && (wparam >> 16) == EN_CHANGE {
+                let state = app_state(hwnd);
+                sync_visible_selection(hwnd, state);
+                state.filter = control_text(hwnd, IDC_FILTER);
+                let count = render_tracks(hwnd, state);
+                SetFocus(GetDlgItem(hwnd, IDC_FILTER));
+                if count == 0 && !state.tracks.is_empty() {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "No hay pistas coincidentes. Borra el filtro para ver todas.");
+                } else {
+                    set_text(GetDlgItem(hwnd, IDC_STATUS), "Filtro local aplicado; las selecciones ocultas se conservan.");
+                }
             } else if id == IDC_DISCOVER {
                 let input = GetDlgItem(hwnd, IDC_URL);
                 let length = GetWindowTextLengthW(input).max(0) as usize;
@@ -353,6 +433,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "Consultando las pistas de subtítulos…");
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "Buscando idiomas…");
@@ -373,23 +454,21 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Pega primero un enlace de YouTube.");
                     return 0;
                 }
-                let list = GetDlgItem(hwnd, IDC_TRACKS);
-                let count = SendMessageW(list, LB_GETSELCOUNT, 0, 0);
-                if count <= 0 {
+                let state = app_state(hwnd);
+                sync_visible_selection(hwnd, state);
+                if state.selected_tracks.is_empty() {
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Primero busca los idiomas y selecciona una o más pistas.");
                     return 0;
                 }
-                let mut indexes = vec![0i32; count as usize];
-                let selected = SendMessageW(list, LB_GETSELITEMS, count as usize, indexes.as_mut_ptr() as Lparam);
-                indexes.truncate(selected.max(0) as usize);
-                let languages = indexes.into_iter().filter_map(|index| {
-                    let length = SendMessageW(list, LB_GETTEXTLEN, index as usize, 0);
-                    if length <= 0 { return None; }
-                    let mut row = vec![0u16; length as usize + 1];
-                    SendMessageW(list, LB_GETTEXT, index as usize, row.as_mut_ptr() as Lparam);
-                    let label = String::from_utf16_lossy(&row[..length as usize]);
-                    label.split(" — ").next().map(str::to_owned)
-                }).collect::<Vec<_>>().join(",");
+                let mut languages = Vec::new();
+                for track in &state.tracks {
+                    if state.selected_tracks.contains(&track_filter::identity(track))
+                        && !languages.contains(&track.code)
+                    {
+                        languages.push(track.code.clone());
+                    }
+                }
+                let languages = languages.join(",");
                 if languages.is_empty() {
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "Selecciona al menos una pista.");
                     return 0;
@@ -401,6 +480,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_URL), 0);
                 EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 0);
+                EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
                 set_text(GetDlgItem(hwnd, IDC_TEXT), "Obteniendo las pistas seleccionadas…");
                 set_text(GetDlgItem(hwnd, IDC_STATUS), "Descargando subtítulos…");
                 let window = hwnd as isize;
@@ -474,6 +554,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             EnableWindow(GetDlgItem(hwnd, IDC_DISCOVER), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_URL), 1);
             EnableWindow(GetDlgItem(hwnd, IDC_TRACKS), 1);
+            EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 1);
             let result = Box::from_raw(lparam as *mut Result<String, String>);
             match *result {
                 Ok(text) => {
@@ -506,18 +587,28 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
                 Ok(tracks) => {
                     let offered = tracks.iter().map(|track| track.code.clone()).collect::<Vec<_>>();
                     let selected = preferences::selected_track_indices(&offered, &preferences::load_selected_languages());
-                    for (index, track) in tracks.into_iter().enumerate() {
-                        let label = wide(&track.display_name());
-                        SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as Lparam);
-                        if selected.contains(&index) {
-                            SendMessageW(list, LB_SETSEL, 1, index as Lparam);
-                        }
+                    let state = app_state(hwnd);
+                    state.tracks = tracks;
+                    state.selected_tracks = selected
+                        .into_iter()
+                        .filter_map(|index| state.tracks.get(index))
+                        .map(track_filter::identity)
+                        .collect();
+                    let visible_count = render_tracks(hwnd, state);
+                    EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 1);
+                    if visible_count == 0 {
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "No hay pistas coincidentes. Borra el filtro para ver todas.");
+                    } else {
+                        set_text(GetDlgItem(hwnd, IDC_STATUS), "✓ Idiomas listos. Mantén Ctrl para elegir más de uno.");
                     }
                     EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 1);
                     set_text(GetDlgItem(hwnd, IDC_TEXT), "Selecciona las pistas que quieras obtener y pulsa «Obtener texto».");
-                    set_text(GetDlgItem(hwnd, IDC_STATUS), "✓ Idiomas listos. Mantén Ctrl para elegir más de uno.");
                 }
                 Err(error) => {
+                    let state = app_state(hwnd);
+                    state.tracks.clear();
+                    state.selected_tracks.clear();
+                    EnableWindow(GetDlgItem(hwnd, IDC_FILTER), 0);
                     EnableWindow(GetDlgItem(hwnd, IDC_FETCH), 0);
                     set_text(GetDlgItem(hwnd, IDC_STATUS), "! No se pudieron consultar los idiomas. Detalle en el resultado.");
                     SendMessageW(GetDlgItem(hwnd, IDC_TEXT), EM_SETSEL, 0, -1);
@@ -526,7 +617,12 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, message: u32, wparam: Wparam, 
             }
             0
         }
-        WM_DESTROY => { PostQuitMessage(0); 0 }
+        WM_DESTROY => {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+            if !state.is_null() { drop(Box::from_raw(state)); }
+            PostQuitMessage(0);
+            0
+        }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
