@@ -59,6 +59,8 @@ Keep these four files together when sharing the app: `texto-youtube.exe`, `texto
 2. The list shows the available manual and automatic caption tracks. Spanish is selected by default; if unavailable, English is selected; otherwise the first available track is selected.
 3. Select one or more tracks. Hold **Ctrl** while clicking to add or remove tracks, then select **Get transcript**. Each retrieved track appears in the result with its language code.
 
+Use the local filter above the track list to search by language code, display name, or manual/automatic source. Filtering does not change your selections; selected tracks remain selected while hidden and are included when you retrieve the transcript.
+
 Select **Save text** beside **Copy text** to save exactly what is shown in the result as UTF-8 plain text. The Save As dialog suggests `transcript-<video-id>.txt`; canceling leaves the result unchanged.
 
 When retrieval starts, the app remembers the selected language codes in `%APPDATA%\TextoYoutube\preferences.json`. On the next search it preselects all remembered languages available for that video. If none are available, it falls back to Spanish, then English, then the first track. Delete `preferences.json` to reset this preference; it stores language codes only.

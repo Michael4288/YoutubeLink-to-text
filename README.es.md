@@ -59,6 +59,8 @@ Al compartir la aplicación, mantén juntos estos cuatro archivos: `texto-youtub
 2. La lista muestra las pistas manuales y automáticas disponibles. Se selecciona español por defecto; si no existe, inglés; y si tampoco está, la primera pista disponible.
 3. Elige una o más pistas. Mantén **Ctrl** mientras haces clic para agregar o quitar pistas y luego pulsa **Obtener texto**. Cada pista obtenida aparece en el resultado con su código de idioma.
 
+Usa el filtro local sobre la lista para buscar por código de idioma, nombre visible o fuente manual/automática. Filtrar no cambia las selecciones: las pistas seleccionadas siguen seleccionadas aunque queden ocultas y se incluyen al obtener la transcripción.
+
 Pulsa **Guardar texto**, junto a **Copiar texto**, para guardar exactamente el contenido visible como texto UTF-8. El diálogo sugiere `transcript-<id-del-video>.txt`; cancelar no cambia el resultado.
 
 Al iniciar la descarga, la aplicación recuerda los códigos elegidos en `%APPDATA%\TextoYoutube\preferences.json`. En la siguiente búsqueda selecciona todos los idiomas guardados que ofrezca el video. Si ninguno está disponible, usa español, luego inglés y finalmente la primera pista. Borra `preferences.json` para restablecer esta preferencia; el archivo solo guarda códigos de idioma.
