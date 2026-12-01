@@ -11,7 +11,7 @@ pub struct SubtitleTrack {
     pub code: String,
     pub name: String,
     pub source: String,
-    manual: bool,
+    pub(crate) manual: bool,
 }
 
 const VALID_YOUTUBE_EXAMPLE: &str = "https://www.youtube.com/watch?v=VIDEO_ID";
