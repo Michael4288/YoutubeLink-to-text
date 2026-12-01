@@ -66,6 +66,7 @@ Al iniciar la descarga, la aplicación recuerda los códigos elegidos en `%APPDA
 La aplicación consulta qué pistas existen antes de descargar subtítulos. No descarga todas las pistas automáticamente. Para reducir errores por límite de solicitudes, espera entre solicitudes y reintenta las solicitudes HTTP fallidas. Si YouTube responde HTTP 429, espera unos minutos antes de volver a intentarlo.
 
 Se quitan las etiquetas de WebVTT y se decodifican entidades comunes, como comillas, espacios no separables y referencias numéricas decimales o hexadecimales válidas. Las entidades desconocidas o malformadas se conservan visibles.
+Los archivos de subtítulos descargados se guardan en una carpeta temporal por solicitud y se eliminan al terminar la recuperación.
 
 ## Usar la consola
 
